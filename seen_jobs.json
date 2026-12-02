@@ -1128,5 +1128,35 @@
     "url": "https://logica-it.com/jobs/21575/",
     "experience": "Entry level / מפתח/ת SQL בתחילת הדרך",
     "discovered_at": "2026-11-30T18:35:50.761467"
+  },
+  {
+    "company": "apple",
+    "title": "Camera System Student",
+    "referral_contact": "הגשה ישירה באתר (ללא רפרל)",
+    "referral_type": "הגשה ישירה",
+    "location": "Herzliya, Israel",
+    "url": "https://jobs.apple.com/en-il/details/200697196-0865/camera-system-student?team=HRDWR",
+    "experience": "Student role (0-2 YOE)",
+    "discovered_at": "2026-12-02T01:27:08.989601"
+  },
+  {
+    "company": "apple",
+    "title": "Junior Design Verification Engineer",
+    "referral_contact": "הגשה ישירה באתר (ללא רפרל)",
+    "referral_type": "הגשה ישירה",
+    "location": "Haifa/Herzliya, Israel",
+    "url": "https://jobs.apple.com/en-il/details/200696958-1451/junior-design-verification-engineer?team=HRDWR",
+    "experience": "Junior role (0-2 YOE)",
+    "discovered_at": "2026-12-02T01:27:08.989625"
+  },
+  {
+    "company": "apple",
+    "title": "Junior Design Verification Engineer",
+    "referral_contact": "הגשה ישירה באתר (ללא רפרל)",
+    "referral_type": "הגשה ישירה",
+    "location": "Herzliya/Haifa, Israel",
+    "url": "https://jobs.apple.com/en-il/details/200696958-0865/junior-design-verification-engineer?team=HRDWR",
+    "experience": "Junior role (0-2 YOE)",
+    "discovered_at": "2026-12-02T01:27:08.989632"
   }
 ]
