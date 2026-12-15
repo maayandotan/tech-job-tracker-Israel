@@ -16,16 +16,17 @@ Key Upgrades:
    - Waits 65s on HTTP 429 so the per-minute quota window resets cleanly.
    - Circuit Breaker: Stops AI stage immediately after 3 consecutive 429 batch failures, saving progress safely.
 4. Strict YOE & Anti-Guessing Guard:
-   - Rejects pages with < 150 chars description and postings requiring min YOE > config max_yoe (allows 1-3, rejects 3+, 3-5).
+   - Uses job-detail content signals to trigger rendered-page fetching and rejects postings requiring min YOE > config max_yoe.
 """
 
 import os
 import sys
+import argparse
 import re
 import json
 import time
 import hashlib
-from datetime import datetime
+from datetime import datetime, timezone
 from urllib.parse import urljoin, urlparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -54,6 +55,7 @@ else:
 
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 SEEN_JOBS_FILE = os.path.join(BASE_DIR, "seen_jobs.json")
+AUDIT_REPORT_FILE = os.path.join(BASE_DIR, "audit_report.json")
 CHECKPOINT_FILE = os.path.join(BASE_DIR, "progress_checkpoint.json")
 OUTPUT_EXCEL = os.path.join(BASE_DIR, f"new_jobs_{datetime.now().strftime('%Y%m%d')}.xlsx")
 
@@ -103,7 +105,10 @@ HEADERS = {
 
 class GeminiRateLimitError(RuntimeError):
     """Raised when Gemini API returns HTTP 429 repeatedly."""
-    pass
+
+    def __init__(self, message, count=0):
+        super().__init__(message)
+        self.count = count
 
 
 def load_json(filepath, default_val):
@@ -121,8 +126,174 @@ def save_json(filepath, data):
         json.dump(data, f, indent=2, ensure_ascii=False)
 
 
+def new_run_diagnostics(total_companies):
+    return {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "status": "running",
+        "companies": {
+            "total": total_companies,
+            "successful_scrapes": 0,
+            "failed_scrapes": 0,
+            "scrape_methods": {
+                "ats_api": 0,
+                "html": 0,
+                "playwright": 0,
+                "unknown": 0,
+            },
+            "failure_breakdown": {},
+            "broken_404": [],
+        },
+        "filtering": {
+            "candidate_links_found": 0,
+            "unseen_candidates": 0,
+            "skipped_short_description": 0,
+            "rejected_excessive_min_yoe": 0,
+            "rejected_location_gate": 0,
+            "rejected_closed_posting": 0,
+            "playwright_detail_fetch_cap_hits": 0,
+        },
+        "location_rejected_sample": [],
+        "yoe_rejected_sample": [],
+        "spa_failures_sample": [],
+        "ai": {
+            "batches_sent": 0,
+            "http_429_count": 0,
+            "circuit_breaker_triggered": False,
+            "approved_jobs": [],
+            "rejected_sample": [],
+            "final_approved_count": 0,
+        },
+        "demoted_false_positives": [],
+        "conclusions": "",
+        "recommendations": [],
+    }
+
+
+def record_company_scrape(diagnostics, name, url, success, reason="", method="unknown"):
+    companies = diagnostics["companies"]
+    if success:
+        companies["successful_scrapes"] += 1
+        method_counts = companies["scrape_methods"]
+        method_counts[method if method in method_counts else "unknown"] += 1
+        return
+
+    companies["failed_scrapes"] += 1
+    reason_lower = str(reason).lower()
+    if "404" in reason_lower:
+        category = "404"
+    elif "403" in reason_lower:
+        category = "403"
+    elif "429" in reason_lower:
+        category = "429"
+    elif "linkedin" in reason_lower:
+        category = "LinkedIn"
+    elif "spa" in reason_lower or "client-side rendered" in reason_lower:
+        category = "SPA"
+    elif "timeout" in reason_lower:
+        category = "Timeout"
+    else:
+        category = str(reason or "Unknown")
+    breakdown = companies["failure_breakdown"]
+    breakdown[category] = breakdown.get(category, 0) + 1
+    if category == "404":
+        companies["broken_404"].append({"name": name, "url": url})
+
+
+def record_rejected_candidate(diagnostics, job, stage, reason):
+    ai_diagnostics = diagnostics["ai"]
+    sample = ai_diagnostics["rejected_sample"]
+    if len(sample) >= 10:
+        return
+    sample.append({
+        "company": job.get("company", ""),
+        "title": job.get("title", ""),
+        "url": job.get("url", ""),
+        "location": job.get("page_location", job.get("location", "Unspecified")),
+        "rejection_stage": stage,
+        "reason": str(reason),
+    })
+
+
+def record_filter_rejection_sample(diagnostics, sample_key, item):
+    sample = diagnostics[sample_key]
+    if len(sample) < 5:
+        sample.append(item)
+
+
+def record_spa_failure(diagnostics, company, url, reason):
+    if diagnostics is None:
+        return
+    record_filter_rejection_sample(
+        diagnostics,
+        "spa_failures_sample",
+        {"company": company, "url": url, "reason": str(reason)},
+    )
+
+
+def record_playwright_detail_cap(diagnostics, eligible_count, max_pages):
+    cap_hits = max(0, eligible_count - max_pages)
+    diagnostics["filtering"]["playwright_detail_fetch_cap_hits"] = cap_hits
+    return cap_hits
+
+
+def apply_second_judge_results(confirmed_new_jobs, seen_jobs, approved_jobs, audit_result):
+    judgments = {
+        item.get("job_index"): item
+        for item in audit_result.get("second_judge", [])
+        if isinstance(item, dict)
+    }
+    demoted = []
+    demoted_hashes = set()
+    for index, job in enumerate(approved_jobs, 1):
+        judgment = judgments.get(index)
+        if judgment and is_complete_ai_approval(judgment):
+            continue
+
+        flags = (
+            "is_single_specific_job",
+            "is_target_role",
+            "is_matching_yoe",
+            "is_matching_location",
+        )
+        failed_checks = [flag for flag in flags if not judgment or judgment.get(flag) is not True]
+        reason = (judgment or {}).get("reason") or (judgment or {}).get("rejection_reason")
+        if not reason:
+            reason = (
+                "Second judge did not return a validation"
+                if not judgment else
+                "Second judge rejected: " + ", ".join(failed_checks or ["approved was not true"])
+            )
+        demoted.append({**job, "reason": str(reason), "failed_checks": failed_checks})
+        demoted_hashes.add(compute_job_hash(job["company"], job["title"], job["url"]))
+
+    if demoted_hashes:
+        confirmed_new_jobs[:] = [
+            job for job in confirmed_new_jobs
+            if compute_job_hash(job["company"], job["title"], job["url"]) not in demoted_hashes
+        ]
+        seen_jobs[:] = [
+            job for job in seen_jobs
+            if compute_job_hash(job["company"], job["title"], job["url"]) not in demoted_hashes
+        ]
+    return demoted
+
+
+def add_confirmed_jobs_to_seen(confirmed_new_jobs, seen_jobs):
+    seen_hashes = {
+        compute_job_hash(job["company"], job["title"], job["url"])
+        for job in seen_jobs
+    }
+    for job in confirmed_new_jobs:
+        job_hash = compute_job_hash(job["company"], job["title"], job["url"])
+        if job_hash not in seen_hashes:
+            seen_jobs.append(job)
+            seen_hashes.add(job_hash)
+
+
 def load_user_config():
-    raw = load_json(CONFIG_FILE, {})
+    local_config_file = os.path.join(BASE_DIR, "config.local.json")
+    config_file = local_config_file if os.path.exists(local_config_file) else CONFIG_FILE
+    raw = load_json(config_file, {})
     cfg = DEFAULT_CONFIG.copy()
     if isinstance(raw, dict):
         for k in DEFAULT_CONFIG:
@@ -146,7 +317,7 @@ FOREIGN_LOCATION_REGEX = re.compile(
     r"\b(bangkok|thailand|singapore|australia|sydney|melbourne|london|uk\b|united kingdom|"
     r"germany|deutschland|berlin|munich|walldorf|potsdam|frankfurt|dresden|hamburg|"
     r"poland|warsaw|krakow|india|bangalore|bengaluru|hyderabad|pune|gurgaon|"
-    r"canada|toronto|vancouver|new[\s\-_]+york|nyc\b|san[\s\-_]+francisco|california|seattle|"
+    r"canada|toronto|vancouver|washington(?:[\s,]+d\.?c\.?)?|new[\s\-_]+york|nyc\b|san[\s\-_]+francisco|california|seattle|"
     r"chicago|austin|texas|boston|paris|france|amsterdam|netherlands|dublin|ireland|"
     r"tokyo|japan|spain|madrid|barcelona|brazil|mexico|colombia|philippines|vietnam)\b",
     re.IGNORECASE
@@ -159,6 +330,62 @@ ISRAEL_LOCATION_REGEX = re.compile(
     r"kfar[\s\-_]+saba|כפר[\s\-_]+סבא|holon|חולון|remote\s*\(?israel\)?)\b",
     re.IGNORECASE
 )
+
+
+def has_explicit_target_location(location):
+    """Return whether a location field explicitly identifies the configured Israel target."""
+    if not IS_ISRAEL_TARGET:
+        return True
+    return bool(ISRAEL_LOCATION_REGEX.search(str(location or "")))
+
+
+def is_explicit_non_target_location(location):
+    """Only treat a populated location field as a deterministic location rejection."""
+    normalized_location = str(location or "").strip()
+    if not normalized_location or normalized_location.lower() == "unspecified":
+        return False
+    return not has_explicit_target_location(normalized_location)
+
+
+def has_hebrew_characters(value):
+    return bool(re.search(r"[\u0590-\u05ff]", str(value or "")))
+
+
+def should_reject_pre_ai_location(job):
+    page_location = str(job.get("page_location") or "").strip()
+    if not is_explicit_non_target_location(page_location):
+        return False
+    if not IS_ISRAEL_TARGET:
+        return True
+    if FOREIGN_LOCATION_REGEX.search(page_location):
+        return True
+
+    hostname = (urlparse(str(job.get("url") or "")).hostname or "").lower()
+    has_israeli_domain = hostname.endswith(".co.il")
+    contains_hebrew = (
+        has_hebrew_characters(job.get("title"))
+        or has_hebrew_characters(page_location)
+    )
+    return not (has_israeli_domain or contains_hebrew)
+
+
+def extract_explicit_target_location(text):
+    if not IS_ISRAEL_TARGET:
+        return "Unspecified"
+    match = ISRAEL_LOCATION_REGEX.search(str(text or ""))
+    return match.group(0) if match else "Unspecified"
+
+
+def is_complete_ai_approval(evaluation):
+    required_flags = (
+        "approved",
+        "is_single_specific_job",
+        "is_target_role",
+        "is_matching_yoe",
+        "is_matching_location",
+    )
+    return all(evaluation.get(flag) is True for flag in required_flags)
+
 
 NON_JOB_URL_PATTERNS = re.compile(
     r"("
@@ -179,7 +406,7 @@ NON_JOB_URL_PATTERNS = re.compile(
 )
 
 JOB_URL_HINT_REGEX = re.compile(
-    r"(/jobs?/|/careers?/|/positions?/|/openings?/|/vacancies/|greenhouse\.io|lever\.co|ashbyhq\.com|comeet\.com|workdayjobs\.com)",
+    r"(/jobs?/|/careers?/|/positions?/|/openings?/|/vacancies/|greenhouse\.io|lever\.co|ashbyhq\.com|comeet\.com|workdayjobs\.com|[?&](?:jobid|jid)=)",
     re.IGNORECASE
 )
 
@@ -207,7 +434,7 @@ MARKETING_TITLE_REGEX = re.compile(
 )
 
 GENERIC_CTA_REGEX = re.compile(
-    r"^(read more|learn more|apply now|apply|view job|see details|more details|details|לפרטים|הגש מועמדות|למשרה|קרא עוד)$",
+    r"^(read more|learn more|apply now|apply|view job|see details|more details|details|לפרטים|לפירוט המשרה|לפרטי המשרה|צפה במשרה|הגש מועמדות|למשרה|קרא עוד)$",
     re.IGNORECASE
 )
 
@@ -216,44 +443,6 @@ ROLE_NOUN_REGEX = re.compile(
     r"intern\b|internship|student|graduate|grad\b|מפתח|מפתחת|מתכנת|מתכנתת|מהנדס|מהנדסת|סטודנט|סטודנטית|בוגר|בוגרת)\b",
     re.IGNORECASE
 )
-
-
-def build_reject_title_regex(cfg):
-    excluded_lower = " ".join(str(x).lower() for x in cfg.get("excluded_roles", []))
-    max_yoe = int(cfg.get("max_yoe", 2))
-
-    patterns = [
-        r"legal", r"counsel", r"office manager", r"administrative",
-        r"receptionist", r"executive assistant", r"payroll", r"accounting",
-        r"מדריך", r"קורס", r"הכשרה", r"הכשרות", r"סדנה", r"טיפים", r"איך להצליח"
-    ]
-
-    if "customer success" in excluded_lower or "csm" in excluded_lower:
-        patterns.extend([r"customer success", r"csm\b"])
-    if "support" in excluded_lower:
-        patterns.extend([r"support engineer", r"support specialist", r"it support", r"helpdesk", r"technical support"])
-    if "operations" in excluded_lower:
-        patterns.extend([r"operations", r"supply chain", r"logistics", r"procurement", r"supply operation"])
-    if "sales" in excluded_lower:
-        patterns.extend([r"sales", r"account executive", r"bdr\b", r"sdr\b", r"business development"])
-    if "marketing" in excluded_lower:
-        patterns.extend([r"marketing", r"content writer", r"growth", r"copywriter", r"seo\b"])
-    if "hr" in excluded_lower or "recruiter" in excluded_lower:
-        patterns.extend([r"recruiter", r"talent acquisition", r"hr\b", r"human resources"])
-    if "finance" in excluded_lower:
-        patterns.append(r"finance")
-    if "qa" in excluded_lower:
-        patterns.extend([r"qa\b", r"manual tester", r"qc\b", r"quality assurance"])
-    if "devops" in excluded_lower:
-        patterns.extend([r"devops", r"sre\b", r"infrastructure engineer", r"sysadmin", r"system administrator"])
-
-    if max_yoe <= 2:
-        patterns.extend([
-            r"vp\b", r"director", r"chief", r"head of", r"lead\b", r"leader\b",
-            r"principal", r"staff\b", r"architect", r"manager\b", r"senior", r"sr\b", r"expert", r"ראש צוות"
-        ])
-
-    return re.compile(r"\b(" + "|".join(patterns) + r")\b", re.IGNORECASE)
 
 
 def build_candidate_title_regex(cfg):
@@ -283,15 +472,87 @@ def build_candidate_title_regex(cfg):
     return re.compile(r"\b(" + "|".join(unique_keywords) + r")\b", re.IGNORECASE)
 
 
-REJECT_TITLE_REGEX = build_reject_title_regex(USER_CONFIG)
 CANDIDATE_TITLE_REGEX = build_candidate_title_regex(USER_CONFIG)
+
+EXCLUDED_TITLE_PATTERNS = {
+    "qa": r"\b(?:qa|quality assurance|manual tester|qa tester)\b",
+    "devops": r"\b(?:devops|sre)\b",
+    "customer success": r"\b(?:customer success|csm)\b",
+    "operations": r"\b(?:operations|supply chain|logistics|procurement)\b",
+    "sales": r"\b(?:sales|account executive|business development|bdr|sdr)\b",
+    "marketing": r"\b(?:marketing|content writer|growth|copywriter|seo)\b",
+    "hr": r"\b(?:hr|human resources|recruiter|talent acquisition)\b",
+    "finance": r"\bfinance\b",
+    "support": r"\b(?:support engineer|support specialist|technical support|it support|helpdesk)\b",
+}
+
+NON_TECH_ANALYST_TITLE_REGEX = re.compile(
+    r"\b(?:performance|decision|business|product|marketing|financial|sales)\s+analyst\b",
+    re.IGNORECASE,
+)
+
+NON_ENGINEERING_POLICY_TITLE_REGEX = re.compile(
+    r"\bpolicy\s+researcher\b|\btechnical\s+policy\b",
+    re.IGNORECASE,
+)
+
+SENIORITY_TITLE_REGEX = re.compile(
+    r"\b(mid(?:[\s-]+level)?|senior|sr|lead|leader|principal|staff|architect|manager|director|vp|chief)\b|head\s+of|ראש צוות|מנוסה",
+    re.IGNORECASE,
+)
+ENTRY_LEVEL_TITLE_REGEX = re.compile(
+    r"\b(?:junior|student|graduate|entry[\s-]*level|intern)\b|"
+    r"ג['׳]?וניור|סטודנט|בוגר|ללא\s+ניסיון",
+    re.IGNORECASE,
+)
+LOW_YOE_TITLE_REGEX = re.compile(
+    r"\b0\s*[-–]\s*2(?:\s*(?:years?|yrs?|yoe))?\b|0\s*[-–]\s*2\s*(?:שנים|שנות)",
+    re.IGNORECASE,
+)
+
+
+def is_seniority_title(title, max_yoe=None):
+    max_yoe = int(USER_CONFIG.get("max_yoe", 2) if max_yoe is None else max_yoe)
+    title = str(title or "")
+    return (
+        max_yoe <= 2
+        and bool(SENIORITY_TITLE_REGEX.search(title))
+        and not (ENTRY_LEVEL_TITLE_REGEX.search(title) or LOW_YOE_TITLE_REGEX.search(title))
+    )
+
+
+def has_explicit_entry_level_title(title):
+    return bool(ENTRY_LEVEL_TITLE_REGEX.search(str(title or "")))
+
+
+def is_excluded_role_title(title, cfg=None):
+    cfg = cfg or USER_CONFIG
+    excluded = " ".join(str(role).lower() for role in cfg.get("excluded_roles", []))
+    for role, pattern in EXCLUDED_TITLE_PATTERNS.items():
+        if role in excluded and re.search(pattern, str(title or ""), re.IGNORECASE):
+            return True
+    return False
+
+
+CLOSED_POSTING_REGEX = re.compile(
+    r"no\s+longer\s+accepting\s+applications|this\s+(?:job|position|posting)\s+(?:is\s+)?no\s+longer\s+(?:available|open|active)|"
+    r"(?:job|position)\s+has\s+been\s+filled|the\s+job\s+you\s+are\s+looking\s+for\s+(?:is\s+no\s+longer|does\s+not\s+exist)|"
+    r"\bpage\s+not\s+found\b|\bjob\s+not\s+found\b|"
+    r"המשרה\s+(?:כבר\s+)?(?:לא|אינה)\s+(?:פתוחה|פעילה|רלוונטית)|המשרה\s+אוישה",
+    re.IGNORECASE,
+)
+
+
+def is_closed_posting(text):
+    """True when the fetched job page says the posting is closed or missing."""
+    return bool(CLOSED_POSTING_REGEX.search(str(text or "")))
 
 
 def has_excessive_min_yoe(text, max_allowed_yoe):
     """
     Checks if the job text explicitly requires a minimum number of years > max_allowed_yoe.
     - Allows ranges like '1-3 years' or '2-4 years' (because minimum is <= max_allowed_yoe).
-    - Rejects '3+ years', '3-5 years', 'at least 3 years', 'minimum 3 years', '4+ years of experience', etc.
+    - Rejects '3+ years', '3-5 years', 'at least 3 years', 'minimum 3 years', and Hebrew 'at least' forms.
     """
     if not text:
         return False
@@ -299,7 +560,8 @@ def has_excessive_min_yoe(text, max_allowed_yoe):
     pattern = re.compile(
         r"(?:at\s+least|minimum(?:\s+of)?|min\.?|לפחות)?\s*"
         r"(\d{1,2})\s*(?:\+|(?:\s*[-–—to]+\s*\d{1,2}))?\s*"
-        r"(?:years?|yrs?|שנים|שנות)\s*(?:of)?\s*(?:experience|industry|hands-on|ניסיון)?",
+        r"(?:years?|yrs?|שנים|שנות)\s*(?:of)?\s*(?:experience|industry|hands-on|ניסיון)?"
+        r"(?:\s*(?:at\s+least|לפחות))?",
         re.IGNORECASE
     )
 
@@ -328,20 +590,23 @@ def call_gemini_with_retries(payload, timeout=45):
 
     url = (
         "https://generativelanguage.googleapis.com/v1beta/"
-        f"models/{MODEL_NAME}:generateContent?key={GEMINI_API_KEY}"
+        f"models/{MODEL_NAME}:generateContent"
     )
+    headers = {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}
     max_attempts = 3
+    rate_limit_count = 0
 
     for attempt in range(1, max_attempts + 1):
         try:
-            res = requests.post(url, json=payload, timeout=timeout)
+            res = requests.post(url, json=payload, headers=headers, timeout=timeout)
             if res.status_code == 200:
                 return res.json()
 
             print(f"    [!] Gemini HTTP {res.status_code} ({attempt}/{max_attempts})")
             if res.status_code == 429:
+                rate_limit_count += 1
                 if attempt == max_attempts:
-                    raise GeminiRateLimitError("HTTP 429 rate/quota limit")
+                    raise GeminiRateLimitError("HTTP 429 rate/quota limit", count=rate_limit_count)
                 wait_time = 65
                 print(f"        Rate limit hit. Waiting {wait_time}s for window reset...")
                 time.sleep(wait_time)
@@ -394,13 +659,233 @@ def test_gemini_preflight():
 
 # --- ATS API Direct Scrapers ---
 
+def parse_workday_url(url):
+    parsed = urlparse(url)
+    hostname = parsed.hostname or ""
+    if not hostname.lower().endswith(".myworkdayjobs.com"):
+        return None
+
+    host = parsed.netloc
+    tenant = hostname.split(".", 1)[0]
+    path_parts = [part for part in parsed.path.split("/") if part]
+    while path_parts and re.fullmatch(r"[a-z]{2}-[a-z]{2}", path_parts[0], re.IGNORECASE):
+        path_parts.pop(0)
+    if not path_parts:
+        return None
+
+    return host, tenant, path_parts[0]
+
+
+def build_workday_cxs_url(host, tenant, site, path="jobs"):
+    return f"https://{host}/wday/cxs/{tenant}/{site}/{path.lstrip('/')}"
+
+
+def _job_location_text(location):
+    if isinstance(location, dict):
+        return ", ".join(
+            str(value).strip()
+            for value in (location.get("city"), location.get("region"), location.get("country"))
+            if value
+        ) or str(location.get("name", "Unspecified"))
+    if isinstance(location, list):
+        return ", ".join(filter(None, (_job_location_text(item) for item in location))) or "Unspecified"
+    return str(location or "Unspecified")
+
+
+def _workable_jobs_from_response(payload):
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict):
+        jobs = payload.get("jobs") or payload.get("results") or []
+        return jobs if isinstance(jobs, list) else []
+    return []
+
+
 def try_ats_api_scrape(company_info, url):
     name = company_info["name"]
     parsed = urlparse(url)
     host = parsed.netloc.lower()
     path_parts = [p for p in parsed.path.split("/") if p]
 
-    # 1. Greenhouse API
+    # 1. Workday CXS API
+    workday = parse_workday_url(url)
+    if workday:
+        workday_host, tenant, site = workday
+        api_url = build_workday_cxs_url(workday_host, tenant, site)
+        candidates = []
+        try:
+            for offset in range(0, 100, 20):
+                response = requests.post(
+                    api_url,
+                    json={
+                        "appliedFacets": {},
+                        "limit": 20,
+                        "offset": offset,
+                        "searchText": "Israel",
+                    },
+                    headers={
+                        **HEADERS,
+                        "Accept": "application/json",
+                        "Content-Type": "application/json",
+                    },
+                    timeout=10,
+                )
+                if response.status_code != 200:
+                    if offset == 0:
+                        return False, []
+                    break
+
+                payload = response.json()
+                postings = payload.get("jobPostings", []) if isinstance(payload, dict) else []
+                if not postings:
+                    return True, candidates
+
+                for posting in postings:
+                    title = posting.get("title", "")
+                    external_path = posting.get("externalPath", "")
+                    if not title or not external_path:
+                        continue
+                    job_url = f"https://{workday_host}/{site}{external_path if external_path.startswith('/') else '/' + external_path}"
+                    if not is_title_candidate(title, job_url):
+                        continue
+
+                    loc = posting.get("locationsText") or _job_location_text(posting.get("location"))
+                    requirements = ""
+                    try:
+                        detail_url = build_workday_cxs_url(
+                            workday_host, tenant, site, external_path
+                        )
+                        detail_response = requests.get(detail_url, headers=HEADERS, timeout=10)
+                        if detail_response.status_code == 200:
+                            detail_payload = detail_response.json()
+                            details = detail_payload.get("jobPostingInfo", {})
+                            if isinstance(details, dict):
+                                loc = (
+                                    details.get("location")
+                                    or details.get("locationsText")
+                                    or details.get("additionalLocations")
+                                    or loc
+                                )
+                                requirements = BeautifulSoup(
+                                    details.get("jobDescription") or "",
+                                    "html.parser",
+                                ).get_text(separator="\n", strip=True)
+                    except (requests.RequestException, ValueError):
+                        pass
+
+                    loc = _job_location_text(loc)
+                    if IS_ISRAEL_TARGET and FOREIGN_LOCATION_REGEX.search(loc) and not ISRAEL_LOCATION_REGEX.search(loc):
+                        continue
+                    candidates.append({
+                        "company": name,
+                        "title": title,
+                        "url": job_url,
+                        "context_snippet": f"{title} - {loc}",
+                        "requirements_text": requirements[:6000],
+                        "page_location": loc,
+                        "referral_contact": company_info.get("referral_contact", "הגשה ישירה באתר (ללא רפרל)"),
+                        "referral_type": company_info.get("referral_type", "הגשה ישירה")
+                    })
+
+                total = payload.get("total", 0) if isinstance(payload, dict) else 0
+                if (total and offset + len(postings) >= total) or len(postings) < 20:
+                    break
+            return True, candidates
+        except (requests.RequestException, ValueError):
+            return False, []
+
+    # 2. Workable public API, including the Humanz careers embed.
+    workable_slug = None
+    if host.endswith("apply.workable.com") and path_parts:
+        workable_slug = path_parts[0]
+    elif name.casefold() == "humanz":
+        workable_slug = "humanz"
+    if workable_slug:
+        api_urls = [
+            (
+                "post",
+                f"https://apply.workable.com/api/v3/accounts/{workable_slug}/jobs",
+            ),
+            (
+                "get",
+                f"https://apply.workable.com/api/v1/widget/accounts/{workable_slug}",
+            ),
+        ]
+        for method, api_url in api_urls:
+            try:
+                if method == "post":
+                    response = requests.post(
+                        api_url,
+                        json={
+                            "query": "",
+                            "location": "",
+                            "department": [],
+                            "workplace": [],
+                            "remote": [],
+                            "employment_type": [],
+                        },
+                        headers={
+                            **HEADERS,
+                            "Accept": "application/json",
+                            "Content-Type": "application/json",
+                        },
+                        timeout=10,
+                    )
+                else:
+                    response = requests.get(
+                        api_url,
+                        headers={**HEADERS, "Accept": "application/json"},
+                        timeout=10,
+                    )
+                if response.status_code != 200:
+                    continue
+
+                postings = _workable_jobs_from_response(response.json())
+                candidates = []
+                for posting in postings:
+                    title = posting.get("title") or posting.get("name") or ""
+                    shortcode = posting.get("shortcode") or posting.get("shortCode") or ""
+                    job_url = (
+                        posting.get("url")
+                        or posting.get("applicationUrl")
+                        or (
+                            f"https://apply.workable.com/{workable_slug}/j/{shortcode}"
+                            if shortcode
+                            else ""
+                        )
+                    )
+                    if job_url and not urlparse(job_url).scheme:
+                        job_url = urljoin(f"https://apply.workable.com/{workable_slug}/", job_url)
+                    if not is_title_candidate(title, job_url):
+                        continue
+
+                    loc = _job_location_text(
+                        posting.get("location")
+                        or posting.get("locations")
+                        or posting.get("city")
+                    )
+                    if IS_ISRAEL_TARGET and FOREIGN_LOCATION_REGEX.search(loc) and not ISRAEL_LOCATION_REGEX.search(loc):
+                        continue
+                    description = posting.get("description") or posting.get("descriptionPlain") or ""
+                    requirements = BeautifulSoup(
+                        description, "html.parser"
+                    ).get_text(separator="\n", strip=True)
+                    candidates.append({
+                        "company": name,
+                        "title": title,
+                        "url": job_url,
+                        "context_snippet": f"{title} - {loc}",
+                        "requirements_text": requirements[:6000],
+                        "page_location": loc,
+                        "referral_contact": company_info.get("referral_contact", "הגשה ישירה באתר (ללא רפרל)"),
+                        "referral_type": company_info.get("referral_type", "הגשה ישירה")
+                    })
+                if candidates or method == "get":
+                    return True, candidates
+            except (requests.RequestException, ValueError):
+                continue
+
+    # 3. Greenhouse API
     if "greenhouse.io" in host and path_parts:
         board = path_parts[0]
         api_url = f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs?content=true"
@@ -433,10 +918,11 @@ def try_ats_api_scrape(company_info, url):
         except Exception:
             pass
 
-    # 2. Lever API
-    if "jobs.lever.co" in host and path_parts:
+    # 4. Lever API
+    if host in ("jobs.lever.co", "jobs.eu.lever.co") and path_parts:
         slug = path_parts[0]
-        api_url = f"https://api.lever.co/v0/postings/{slug}?mode=json"
+        api_host = "api.eu.lever.co" if host == "jobs.eu.lever.co" else "api.lever.co"
+        api_url = f"https://{api_host}/v0/postings/{slug}?mode=json"
         try:
             r = requests.get(api_url, timeout=10)
             if r.status_code == 200:
@@ -468,7 +954,7 @@ def try_ats_api_scrape(company_info, url):
         except Exception:
             pass
 
-    # 3. Ashby API
+    # 5. Ashby API
     if "jobs.ashbyhq.com" in host and path_parts:
         slug = path_parts[0]
         api_url = f"https://api.ashbyhq.com/posting-api/job-board/{slug}"
@@ -517,14 +1003,16 @@ def is_title_candidate(title, url=""):
         return False
     if AGENCY_CATEGORY_REGEX.search(url):
         return False
-    if IS_ISRAEL_TARGET:
-        if EUROPE_GENDER_REGEX.search(t):
-            return False
-        if FOREIGN_LOCATION_REGEX.search(f"{t} {url}") and not ISRAEL_LOCATION_REGEX.search(f"{t} {url}"):
-            return False
-    if REJECT_TITLE_REGEX.search(t):
+    if NON_TECH_ANALYST_TITLE_REGEX.search(t):
         return False
-    if not CANDIDATE_TITLE_REGEX.search(t):
+    if NON_ENGINEERING_POLICY_TITLE_REGEX.search(t):
+        return False
+    if is_excluded_role_title(t) or is_seniority_title(t):
+        return False
+    if not (
+        CANDIDATE_TITLE_REGEX.search(t)
+        or (ROLE_NOUN_REGEX.search(t) and JOB_URL_HINT_REGEX.search(url))
+    ):
         return False
     # Require either an explicit job-role noun in title OR a job-like URL path
     if not (ROLE_NOUN_REGEX.search(t) or JOB_URL_HINT_REGEX.search(url)):
@@ -550,16 +1038,62 @@ def extract_candidates_from_soup(soup, base_url, company_info):
 
         title = raw_title
         parent_context = a.parent.get_text(separator=" ", strip=True) if a.parent else ""
+        page_location = "Unspecified"
 
         if GENERIC_CTA_REGEX.match(title) and a.parent:
-            heading = a.parent.find(["h1", "h2", "h3", "h4", "strong"])
-            if heading:
-                title = heading.get_text(separator=" ", strip=True)
-            elif a.parent.parent:
-                heading = a.parent.parent.find(["h1", "h2", "h3", "h4", "strong"])
+            card_containers = [a.parent, a.parent.parent] if a.parent.parent else [a.parent]
+            extracted_title = None
+            for card in card_containers:
+                heading = card.find(["h1", "h2", "h3", "h4", "strong"])
                 if heading:
-                    title = heading.get_text(separator=" ", strip=True)
-                    parent_context = a.parent.parent.get_text(separator=" ", strip=True)
+                    extracted_title = heading.get_text(separator=" ", strip=True)
+                    break
+            if not extracted_title:
+                for card in card_containers:
+                    for element in [card, *card.find_all(True)]:
+                        classes = element.get("class", [])
+                        class_names = " ".join(classes if isinstance(classes, list) else [classes])
+                        if re.search(
+                            r"(?:^|[-_\s])(?:title|position|job[-_\s]?(?:title|position))(?:$|[-_\s])",
+                            class_names,
+                            re.IGNORECASE,
+                        ):
+                            candidate_title = element.get_text(separator=" ", strip=True)
+                            if candidate_title and not GENERIC_CTA_REGEX.match(candidate_title):
+                                extracted_title = candidate_title
+                                break
+                    if extracted_title:
+                        break
+            if not extracted_title:
+                for card in card_containers:
+                    for line in card.get_text(separator="\n", strip=True).splitlines():
+                        line = line.strip()
+                        if (
+                            4 <= len(line) <= 130
+                            and not GENERIC_CTA_REGEX.match(line)
+                            and is_title_candidate(line, href)
+                        ):
+                            extracted_title = line
+                            break
+                    if extracted_title:
+                        break
+            if extracted_title:
+                title = extracted_title
+            if len(card_containers) > 1:
+                parent_context = card_containers[-1].get_text(separator=" ", strip=True)
+
+        container = a.parent
+        for _ in range(3):
+            if container is None:
+                break
+            context = container.get_text(separator=" ", strip=True)
+            if len(context) > 800:
+                break
+            page_location = extract_explicit_target_location(context)
+            if page_location != "Unspecified":
+                parent_context = context
+                break
+            container = container.parent
 
         full_url = urljoin(base_url, href)
         if is_title_candidate(title, full_url):
@@ -572,6 +1106,7 @@ def extract_candidates_from_soup(soup, base_url, company_info):
                 "title": title,
                 "url": full_url,
                 "context_snippet": parent_context[:300],
+                "page_location": page_location,
                 "referral_contact": company_info.get("referral_contact", "הגשה ישירה באתר (ללא רפרל)"),
                 "referral_type": company_info.get("referral_type", "הגשה ישירה")
             })
@@ -588,34 +1123,45 @@ def scrape_single_company(company_info):
     ).strip()
 
     if not url:
-        return name, False, [], "Missing career URL", company_info
+        return name, False, [], "Missing career URL", company_info, "unknown"
     if "linkedin.com/in/" in url or "linkedin.com/company/" in url:
-        return name, False, [], "LinkedIn profile/company page (direct outreach recommended)", company_info
+        return name, False, [], "LinkedIn profile/company page (direct outreach recommended)", company_info, "unknown"
 
     ats_handled, ats_candidates = try_ats_api_scrape(company_info, url)
     if ats_handled:
-        return name, True, ats_candidates, "ATS API scrape successful", company_info
+        return name, True, ats_candidates, "ATS API scrape successful", company_info, "ats_api"
 
     try:
         resp = requests.get(url, headers=HEADERS, timeout=8)
+        if resp.status_code == 429:
+            time.sleep(3)
+            rotated_headers = {
+                **HEADERS,
+                "User-Agent": (
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_6) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/122.0.0.0 Safari/537.36"
+                ),
+            }
+            resp = requests.get(url, headers=rotated_headers, timeout=8)
         if resp.status_code in [403, 429, 503]:
-            return name, False, [], f"Blocked by server (HTTP {resp.status_code})", company_info
+            return name, False, [], f"Blocked by server (HTTP {resp.status_code})", company_info, "unknown"
         if resp.status_code != 200:
-            return name, False, [], f"HTTP error {resp.status_code}", company_info
+            return name, False, [], f"HTTP error {resp.status_code}", company_info, "unknown"
         if "challenge-running" in resp.text or "cf-browser-verification" in resp.text:
-            return name, False, [], "Cloudflare bot challenge detected", company_info
+            return name, False, [], "Cloudflare bot challenge detected", company_info, "unknown"
 
         soup = BeautifulSoup(resp.text, "html.parser")
         body_len = len(soup.get_text(strip=True))
         found_candidates = extract_candidates_from_soup(soup, url, company_info)
 
         if len(found_candidates) == 0 and body_len < 600:
-            return name, False, [], "Client-side rendered SPA (requires JS/browser)", company_info
+            return name, False, [], "Client-side rendered SPA (requires JS/browser)", company_info, "unknown"
 
-        return name, True, found_candidates, "Scrape successful", company_info
+        return name, True, found_candidates, "Scrape successful", company_info, "html"
 
     except requests.exceptions.RequestException as e:
-        return name, False, [], f"Network exception: {type(e).__name__}", company_info
+        return name, False, [], f"Network exception: {type(e).__name__}", company_info, "unknown"
 
 
 def _setup_fast_playwright_page(context):
@@ -630,15 +1176,24 @@ def _setup_fast_playwright_page(context):
     return page
 
 
-def scrape_spa_with_playwright(failed_list, companies_by_name):
+def scrape_spa_with_playwright(failed_list, companies_by_name, diagnostics=None):
     """Uses Headless Chromium ONLY on SPA sites (not 403 WAF blocks) with fast asset blocking."""
-    if not PLAYWRIGHT_AVAILABLE or not failed_list:
+    if not failed_list:
         return [], failed_list
 
     retryable = [f for f in failed_list if "SPA" in f.get("reason", "")]
     non_retryable = [f for f in failed_list if "SPA" not in f.get("reason", "")]
 
     if not retryable:
+        return [], failed_list
+    if not PLAYWRIGHT_AVAILABLE:
+        for item in retryable:
+            record_spa_failure(
+                diagnostics,
+                item.get("name", ""),
+                item.get("link", ""),
+                "Playwright is unavailable",
+            )
         return [], failed_list
 
     print(f"\n=== STAGE 1B: Headless Browser (Playwright) Fallback ({len(retryable)} JS SPA sites) ===")
@@ -656,8 +1211,12 @@ def scrape_spa_with_playwright(failed_list, companies_by_name):
                 url = item["link"]
                 c_info = companies_by_name.get(c_name, {"name": c_name})
                 try:
-                    page.goto(url, wait_until="domcontentloaded", timeout=10000)
-                    page.wait_for_timeout(1500)
+                    page.goto(url, wait_until="domcontentloaded", timeout=15000)
+                    try:
+                        page.wait_for_load_state("networkidle", timeout=5000)
+                    except Exception:
+                        pass
+                    page.wait_for_timeout(3500)
                     soup = BeautifulSoup(page.content(), "html.parser")
                     cands = extract_candidates_from_soup(soup, url, c_info)
                     if cands:
@@ -665,12 +1224,21 @@ def scrape_spa_with_playwright(failed_list, companies_by_name):
                         print(f"  [+] Playwright recovered {len(cands)} candidates from {c_name}")
                     else:
                         still_failed.append(item)
-                except Exception:
+                        record_spa_failure(diagnostics, c_name, url, "No job links found after rendering")
+                except Exception as exc:
                     still_failed.append(item)
+                    record_spa_failure(diagnostics, c_name, url, f"{type(exc).__name__}: {exc}")
 
             browser.close()
     except Exception as exc:
         print(f"  [!] Playwright stage error: {exc}")
+        for item in retryable:
+            record_spa_failure(
+                diagnostics,
+                item.get("name", ""),
+                item.get("link", ""),
+                f"Playwright stage error: {type(exc).__name__}: {exc}",
+            )
         return recovered_candidates, failed_list
 
     return recovered_candidates, still_failed
@@ -679,19 +1247,44 @@ def scrape_spa_with_playwright(failed_list, companies_by_name):
 def extract_clean_text_from_soup(soup):
     extracted_text = ""
     detected_loc = "Unspecified"
+    location_ui_noise_regex = re.compile(
+        r"(?:מספר\s+משרה|לינק|\blink\b|\bjob\s*id\b|\bapply\b)",
+        re.IGNORECASE,
+    )
 
     for script_tag in soup.find_all("script", type="application/ld+json"):
         try:
-            js_data = json.loads(script_tag.string or "{}")
-            if isinstance(js_data, list):
-                js_data = js_data[0] if js_data else {}
-            if js_data.get("@type") == "JobPosting":
+            jsonld_data = json.loads(script_tag.string or "{}")
+            if isinstance(jsonld_data, dict) and isinstance(jsonld_data.get("@graph"), list):
+                jsonld_nodes = jsonld_data["@graph"]
+            elif isinstance(jsonld_data, list):
+                jsonld_nodes = jsonld_data
+            else:
+                jsonld_nodes = [jsonld_data]
+
+            for js_data in jsonld_nodes:
+                if not isinstance(js_data, dict):
+                    continue
+                job_types = js_data.get("@type", [])
+                if isinstance(job_types, str):
+                    job_types = [job_types]
+                if "JobPosting" not in job_types:
+                    continue
+
                 loc_obj = js_data.get("jobLocation", {})
                 if isinstance(loc_obj, list):
                     loc_obj = loc_obj[0] if loc_obj else {}
+                if not isinstance(loc_obj, dict):
+                    loc_obj = {}
                 addr = loc_obj.get("address", {})
+                if not isinstance(addr, dict):
+                    addr = {}
                 locality = addr.get("addressLocality") or ""
                 country = addr.get("addressCountry") or ""
+                if isinstance(country, dict):
+                    country = country.get("name") or country.get("identifier") or ""
+                if str(country).upper() in ("IL", "ISR"):
+                    country = "Israel"
                 if locality or country:
                     detected_loc = f"{locality}, {country}".strip(", ")
                 desc = js_data.get("description", "")
@@ -700,6 +1293,8 @@ def extract_clean_text_from_soup(soup):
                     if len(clean_desc) > 200:
                         extracted_text = clean_desc[:6000]
                         break
+            if extracted_text:
+                break
         except Exception:
             pass
 
@@ -707,7 +1302,12 @@ def extract_clean_text_from_soup(soup):
         loc_candidates = []
         for tag in soup.find_all(["span", "div", "p", "li"], class_=re.compile(r"locat|workplace|city|country", re.I)):
             txt = tag.get_text(strip=True)
-            if 2 < len(txt) < 60:
+            has_location_letters = re.search(r"[A-Za-z\u0590-\u05ff]", txt)
+            if (
+                2 < len(txt) < 60
+                and has_location_letters
+                and not location_ui_noise_regex.search(txt)
+            ):
                 loc_candidates.append(txt)
         if loc_candidates:
             detected_loc = " / ".join(loc_candidates[:2])
@@ -722,8 +1322,29 @@ def extract_clean_text_from_soup(soup):
     return extracted_text, detected_loc
 
 
+def has_meaningful_job_details(text):
+    text = str(text or "").strip()
+    if len(text) < 150:
+        return False
+
+    detail_signals = re.compile(
+        r"\brequirements?\b|\bqualifications?\b|\bwhat\s+you['’]ll\s+do\b|"
+        r"\bwhat\s+you\s+bring\b|\bresponsibilities\b|\bwho\s+you\s+are\b|"
+        r"\babout\s+the\s+role\b|\bskills?\b|\bexperience\b|\byears?\s+of\b|"
+        r"\bb\.?sc\.?\b|\bdegrees?\b|דרישות|כישורים|תיאור\s+התפקיד|ניסיון|שנות\s+ניסיון",
+        re.IGNORECASE,
+    )
+    return bool(detail_signals.search(text))
+
+
 def fetch_job_details(job):
-    if len(job.get("requirements_text", "")) >= 200:
+    current_text = str(job.get("requirements_text", ""))
+    has_year_count = bool(re.search(
+        r"\d{1,2}\s*(?:\+|(?:\s*[-–—to]+\s*\d{1,2}))?\s*(?:years?|yrs?|שנים|שנות)",
+        current_text,
+        re.IGNORECASE,
+    ))
+    if has_meaningful_job_details(current_text) and has_year_count:
         return job
 
     url = job["url"]
@@ -734,21 +1355,39 @@ def fetch_job_details(job):
         r = requests.get(url, headers=HEADERS, timeout=8)
         if r.status_code == 200:
             soup = BeautifulSoup(r.text, "html.parser")
-            extracted_text, detected_loc = extract_clean_text_from_soup(soup)
+            extracted_text, extracted_loc = extract_clean_text_from_soup(soup)
+            if extracted_loc != "Unspecified":
+                detected_loc = extracted_loc
     except Exception:
         pass
 
-    job["requirements_text"] = extracted_text
+    extracted_has_year_count = bool(re.search(
+        r"\d{1,2}\s*(?:\+|(?:\s*[-–—to]+\s*\d{1,2}))?\s*(?:years?|yrs?|שנים|שנות)",
+        extracted_text,
+        re.IGNORECASE,
+    ))
+    if extracted_text and (
+        (extracted_has_year_count and not has_year_count)
+        or not has_meaningful_job_details(current_text)
+        or len(extracted_text) > len(current_text)
+    ):
+        job["requirements_text"] = extracted_text
     job["page_location"] = detected_loc
     return job
 
 
-def fetch_missing_details_with_playwright(jobs_list, max_pages=40):
+def fetch_missing_details_with_playwright(jobs_list, max_pages=80, diagnostics=None):
     """For candidate jobs where static requests returned empty/JS shell, render with Playwright (capped for speed)."""
     if not PLAYWRIGHT_AVAILABLE:
         return jobs_list
 
-    missing = [j for j in jobs_list if len(j.get("requirements_text", "")) < 150][:max_pages]
+    eligible = [
+        j for j in jobs_list
+        if not has_meaningful_job_details(j.get("requirements_text", ""))
+    ]
+    if diagnostics is not None:
+        record_playwright_detail_cap(diagnostics, len(eligible), max_pages)
+    missing = eligible[:max_pages]
     if not missing:
         return jobs_list
 
@@ -762,10 +1401,16 @@ def fetch_missing_details_with_playwright(jobs_list, max_pages=40):
             for job in missing:
                 try:
                     page.goto(job["url"], wait_until="domcontentloaded", timeout=10000)
-                    page.wait_for_timeout(1500)
+                    page.wait_for_timeout(2500)
                     soup = BeautifulSoup(page.content(), "html.parser")
                     txt, loc = extract_clean_text_from_soup(soup)
-                    if len(txt) > len(job.get("requirements_text", "")):
+                    current_text = job.get("requirements_text", "")
+                    current_has_details = has_meaningful_job_details(current_text)
+                    rendered_has_details = has_meaningful_job_details(txt)
+                    if (
+                        (rendered_has_details and not current_has_details)
+                        or (rendered_has_details == current_has_details and len(txt) > len(current_text))
+                    ):
                         job["requirements_text"] = txt
                     if loc != "Unspecified":
                         job["page_location"] = loc
@@ -795,8 +1440,11 @@ def batch_verify_jobs_with_ai(jobs_batch):
     )
 
     location_clause = (
-        f"MUST be located in {TARGET_LOCATION} (Tel Aviv, Haifa, Herzliya, Jerusalem, etc., Hybrid, Remote {TARGET_LOCATION}, or an Israeli company with no foreign office mentioned). "
-        f"STRICTLY REJECT any position located outside {TARGET_LOCATION} (e.g. Germany, Walldorf, Berlin, Bangkok, London, New York, Poland, India, or having (m/f/d))."
+        f"If Detected Page Location explicitly names a location outside {TARGET_LOCATION}, reject the job. "
+        f"If it is Unspecified, evaluate the job's own title, URL, and description for location evidence such as {TARGET_LOCATION}, "
+        "an Israeli city, Hebrew text, or a .co.il domain. Approve only when the posting itself supports a location in Israel; "
+        "if that evidence is absent or ambiguous, reject. "
+        "Never infer location from the company name, registry label, headquarters, other job postings, or the absence of a foreign location."
         if IS_ISRAEL_TARGET else
         f"MUST match the target location: {TARGET_LOCATION}."
     )
@@ -805,15 +1453,28 @@ def batch_verify_jobs_with_ai(jobs_batch):
     for idx, j in enumerate(jobs_batch, 1):
         snippet = j.get("requirements_text", "").strip()
         loc = j.get("page_location", "Unspecified")
+        has_job_details = has_meaningful_job_details(snippet)
         items_text.append(
             f"=== Job #{idx} ===\n"
             f"Company: {j['company']}\n"
             f"Title: {j['title']}\n"
             f"URL: {j['url']}\n"
             f"Detected Page Location: {loc}\n"
+            f"Job-specific details detected: {'yes' if has_job_details else 'no'}\n"
             f"Full Job Description & Requirements:\n{snippet[:3500]}\n"
         )
 
+    yoe_guidance = (
+        "   - Because max_yoe is 2 or less, STRICTLY REJECT titles indicating mid/senior/leadership seniority "
+        "(Mid-level, Senior, Sr, Lead, Leader, Staff, Principal, Manager, Architect, Director, Head of, VP, Chief, ראש צוות), "
+        "even when the description states no years requirement.\n"
+        "   - When Job-specific details detected is yes, for a non-senior technical posting that does not state any minimum years requirement "
+        "(for example it lists only a degree or skills such as B.Sc., Python, or React), set "
+        "is_matching_yoe to true for the configured 0-2 YOE range; do not reject it for missing a year count.\n\n"
+        if max_yoe <= 2 else
+        "   - When Job-specific details detected is yes, if a non-senior technical posting does not state a minimum number of years, do not reject it "
+        "for missing that information; use the other experience evidence against the configured range.\n\n"
+    )
     prompt = (
         "You are an expert technical hiring validator.\n"
         "Carefully read the FULL text of each job posting below, paying close attention to the requirements section "
@@ -828,6 +1489,14 @@ def batch_verify_jobs_with_ai(jobs_batch):
         f"   - MUST accept candidates within {min_yoe} to {max_yoe} years of experience ({student_clause}).\n"
         f"   - Ranges whose MINIMUM is <= {max_yoe} (such as '1-3 years' or '2-3 years') ARE ALLOWED.\n"
         f"   - STRICTLY REJECT any posting whose MINIMUM required experience is >= {max_yoe + 1} years (e.g. '3+ years', '3-5 years', 'at least 3 years', '4+ years', '5+ years').\n\n"
+        "   - If Job-specific details detected is no, OR the supplied text is empty, generic boilerplate, company copy, "
+        "or application instructions without actual job requirements/responsibilities, the available evidence is unverified. "
+        "Absence of requirements is NOT evidence that the role accepts 0 YOE. ONLY approve when the job title explicitly "
+        "signals entry-level using one of these terms: Junior, ג'וניור, Student, סטודנט, Graduate, בוגר, Entry Level, "
+        "Intern, or ללא ניסיון (and all other criteria pass). Reject generic titles such as Full Stack Developer, "
+        "Python Developer, Integration Developer, or COBOL Mainframe when requirements cannot be verified. "
+        "Do not infer junior eligibility from a non-senior title alone.\n\n"
+        f"{yoe_guidance}"
         f"4. Target Location (is_matching_location):\n"
         f"   - {location_clause}\n\n"
         "Candidate Postings:\n"
@@ -862,7 +1531,108 @@ def batch_verify_jobs_with_ai(jobs_batch):
     data = call_gemini_with_retries(payload, timeout=45)
     raw_text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
     parsed = json.loads(raw_text)
-    return parsed.get("evaluations", [])
+    evaluations = parsed.get("evaluations", [])
+    for index, job in enumerate(jobs_batch, 1):
+        evaluation = next(
+            (item for item in evaluations if item.get("job_index") == index),
+            None,
+        )
+        if evaluation is None:
+            continue
+        title = str(job.get("title", ""))
+        snippet = str(job.get("requirements_text", ""))
+        if (
+            not has_meaningful_job_details(snippet)
+            and not has_explicit_entry_level_title(title)
+        ):
+            evaluation["is_matching_yoe"] = False
+            evaluation["approved"] = False
+            evaluation["rejection_reason"] = (
+                "Job requirements could not be verified and the title is not explicitly entry-level"
+            )
+        elif max_yoe <= 2 and is_seniority_title(f"{title} {snippet[:600]}", max_yoe):
+            evaluation["is_matching_yoe"] = False
+            evaluation["approved"] = False
+            evaluation["rejection_reason"] = (
+                "Title or subtitle indicates seniority above the configured experience range"
+            )
+    return evaluations
+
+
+def audit_run_with_ai(diagnostics, config=None):
+    config = config or USER_CONFIG
+    audit_input = {
+        "config": {
+            "min_yoe": config.get("min_yoe", 0),
+            "max_yoe": config.get("max_yoe", 2),
+            "location": config.get("location", TARGET_LOCATION),
+            "target_roles": config.get("target_roles", []),
+            "excluded_roles": config.get("excluded_roles", []),
+            "include_student_and_graduate": config.get("include_student_and_graduate", True),
+        },
+        "funnel": diagnostics,
+    }
+    max_yoe = int(config.get("max_yoe", 2))
+    seniority_and_yoe_guidance = (
+        "When config.max_yoe is 2 or less, strictly reject any title indicating mid/senior/leadership "
+        "seniority (Mid-level, Senior, Sr, Lead, Leader, Staff, Principal, Manager, Architect, Director, Head of, VP, "
+        "Chief, ראש צוות), even if no years count appears in the description. For a non-senior tech posting "
+        "with no stated minimum years requirement, treat it as matching 0-2 YOE (is_matching_yoe: true); "
+        "do not reject merely because it lists only a degree or skills such as B.Sc., Python, or React.\n"
+        if max_yoe <= 2 else
+        "For a non-senior technical posting with no stated minimum years requirement, do not reject it "
+        "merely because it lists only a degree or technical skills.\n"
+    )
+    prompt = (
+        "You are auditing one job-crawler run. Perform two tasks using only the supplied data.\n"
+        "1. Second-judge EVERY job in funnel.ai.approved_jobs. Strictly verify it is one specific vacancy, "
+        "matches config.target_roles and not config.excluded_roles, meets the configured minimum/maximum "
+        "years-of-experience range, and matches config.location based on evidence in the job itself. "
+        "Do not infer location from a company name. Return exactly one second_judge item per approved job, "
+        "with its 1-based job_index, the four boolean flags is_single_specific_job, is_target_role, "
+        "is_matching_yoe, is_matching_location, approved (true only when all checks pass), and a concise reason.\n"
+        f"{seniority_and_yoe_guidance}"
+        "2. Analyze funnel counts and the rejected sample for likely false negatives and bottlenecks. "
+        "Return a concise Hebrew conclusions string and 2-4 concrete, actionable recommendations in Hebrew. "
+        "Recommendations should cite observed evidence where possible; distinguish a measured issue from a hypothesis.\n"
+        "Output only valid JSON with this shape:\n"
+        '{"second_judge":[{"job_index":1,"is_single_specific_job":true,"is_target_role":true,'
+        '"is_matching_yoe":true,"is_matching_location":true,"approved":true,"reason":""}],'
+        '"conclusions":"...", "recommendations":["..."]}\n'
+        "Audit input:\n"
+        f"{json.dumps(audit_input, ensure_ascii=False)}"
+    )
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.0,
+            "responseMimeType": "application/json",
+        },
+    }
+    response = call_gemini_with_retries(payload, timeout=60)
+    raw_text = response["candidates"][0]["content"]["parts"][0]["text"].strip()
+    parsed = json.loads(raw_text)
+    if not isinstance(parsed, dict):
+        raise ValueError("Gemini audit response must be a JSON object")
+    if max_yoe <= 2:
+        judgments = parsed.get("second_judge", [])
+        for index, job in enumerate(diagnostics.get("ai", {}).get("approved_jobs", []), 1):
+            if not is_seniority_title(job.get("title", ""), max_yoe):
+                continue
+            judgment = next(
+                (
+                    item for item in judgments
+                    if isinstance(item, dict) and item.get("job_index") == index
+                ),
+                None,
+            )
+            if judgment is not None:
+                judgment["is_matching_yoe"] = False
+                judgment["approved"] = False
+                judgment["reason"] = (
+                    "Title indicates seniority above the configured experience range"
+                )
+    return parsed
 
 
 # --- Excel Generation ---
@@ -918,17 +1688,95 @@ def export_to_excel(confirmed_jobs, unreached_companies, filepath):
 
 # --- Main Execution ---
 
-def main():
-    test_gemini_preflight()
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Crawl Israeli tech career pages and find entry-level jobs.",
+    )
+    parser.add_argument(
+        "--judge",
+        choices=["gemini", "external"],
+        default="gemini",
+        help=(
+            "gemini (default): verify candidates with Gemini and update seen_jobs.json. "
+            "external: skip Gemini entirely and write pre-filtered candidates with their full "
+            "job text to --candidates-out, for an external reviewer (e.g. an AI agent) to judge."
+        ),
+    )
+    parser.add_argument(
+        "--candidates-out",
+        default=os.path.join(BASE_DIR, ".job_agent", "crawl_candidates.json"),
+        help="Output file for --judge external.",
+    )
+    parser.add_argument(
+        "--companies",
+        default="",
+        help="Comma-separated, case-insensitive substrings; crawl only matching company names.",
+    )
+    parser.add_argument("--limit", type=int, default=0, help="Crawl at most N companies (0 = all).")
+    parser.add_argument(
+        "--seen-file",
+        default=SEEN_JOBS_FILE,
+        help="seen_jobs.json to de-duplicate against (default: ./seen_jobs.json).",
+    )
+    parser.add_argument("--no-excel", action="store_true", help="Do not write the daily Excel report.")
+    return parser.parse_args(argv)
+
+
+def select_companies(companies, name_filter="", limit=0):
+    needles = [n.strip().lower() for n in str(name_filter or "").split(",") if n.strip()]
+    if needles:
+        companies = [
+            c for c in companies
+            if any(n in str(c.get("name", "")).lower() for n in needles)
+        ]
+    if limit and limit > 0:
+        companies = companies[:limit]
+    return companies
+
+
+def build_external_candidate(job):
+    return {
+        "hash": compute_job_hash(job["company"], job["title"], job["url"]),
+        "company": job["company"],
+        "title": job["title"],
+        "url": job["url"],
+        "page_location": job.get("page_location", "Unspecified"),
+        "referral_contact": job.get("referral_contact", ""),
+        "referral_type": job.get("referral_type", ""),
+        "has_job_details": has_meaningful_job_details(job.get("requirements_text", "")),
+        "requirements_text": job.get("requirements_text", ""),
+        "discovered_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    external_judge = args.judge == "external"
+    seen_jobs_file = args.seen_file
+    checkpoint_file = (
+        os.path.join(BASE_DIR, ".job_agent", "progress_checkpoint.json")
+        if external_judge else CHECKPOINT_FILE
+    )
+    write_excel = not args.no_excel and not external_judge
+
+    def maybe_export_excel(*export_args):
+        if write_excel:
+            export_to_excel(*export_args)
+
+    if external_judge:
+        os.makedirs(os.path.dirname(checkpoint_file), exist_ok=True)
+        print("[*] External-judge mode: Gemini is skipped; candidates go to " + args.candidates_out)
+    else:
+        test_gemini_preflight()
 
     print(f"[{datetime.now().strftime('%H:%M:%S')}] Loading companies registry: {os.path.basename(MASTER_FILE)}...")
 
-    companies = load_json(MASTER_FILE, [])
+    companies = select_companies(load_json(MASTER_FILE, []), args.companies, args.limit)
     companies_by_name = {c["name"]: c for c in companies}
-    seen_jobs = load_json(SEEN_JOBS_FILE, [])
+    seen_jobs = load_json(seen_jobs_file, [])
     seen_hashes = {compute_job_hash(j["company"], j["title"], j["url"]) for j in seen_jobs}
 
-    checkpoint = load_json(CHECKPOINT_FILE, {
+    checkpoint = load_json(checkpoint_file, {
         "scraped_companies": [],
         "confirmed_jobs": [],
         "failed_companies": [],
@@ -939,6 +1787,47 @@ def main():
     confirmed_new_jobs = checkpoint.get("confirmed_jobs", [])
     failed_companies = checkpoint.get("failed_companies", [])
     direct_candidates = checkpoint.get("pending_candidates", [])
+    approved_audit_jobs = checkpoint.get("approved_audit_jobs", [])
+    if confirmed_new_jobs and not approved_audit_jobs:
+        approved_audit_jobs = [
+            {
+                "company": job["company"],
+                "title": job["title"],
+                "url": job["url"],
+                "location": job.get("location", "Unspecified"),
+                "experience": job.get("experience", ""),
+                "text_snippet": "",
+            }
+            for job in confirmed_new_jobs
+        ]
+
+    diagnostics = new_run_diagnostics(len(companies))
+    diagnostics["ai"]["approved_jobs"] = approved_audit_jobs
+    diagnostics["ai"]["final_approved_count"] = len(confirmed_new_jobs)
+
+    failures_by_name = {item.get("name"): item for item in failed_companies}
+    scrape_methods = checkpoint.get("scrape_methods", {})
+    company_results = {}
+    for company_name in scraped_set:
+        prior_failure = failures_by_name.get(company_name)
+        if prior_failure:
+            company_results[company_name] = {
+                "success": False,
+                "method": "unknown",
+                "reason": prior_failure.get("reason", "Unknown"),
+                "url": prior_failure.get("link", ""),
+            }
+        else:
+            company_results[company_name] = {
+                "success": True,
+                "method": scrape_methods.get(company_name, "unknown"),
+                "reason": "",
+                "url": (
+                    companies_by_name.get(company_name, {}).get("official_scrape_url")
+                    or companies_by_name.get(company_name, {}).get("career_url")
+                    or companies_by_name.get(company_name, {}).get("link", "")
+                ),
+            }
 
     if scraped_set:
         print(f"[*] Resuming from checkpoint: {len(scraped_set)}/{len(companies)} processed, {len(confirmed_new_jobs)} jobs found.")
@@ -960,11 +1849,22 @@ def main():
                 c = future_to_company[future]
                 completed_count += 1
                 try:
-                    c_name, success, jobs, reason, c_info = future.result()
+                    c_name, success, jobs, reason, c_info, method = future.result()
+                    company_url = (
+                        c_info.get("official_scrape_url")
+                        or c_info.get("career_url")
+                        or c_info.get("link", "")
+                    )
+                    company_results[c_name] = {
+                        "success": success,
+                        "method": method,
+                        "reason": reason,
+                        "url": company_url,
+                    }
                     if not success:
                         failed_companies.append({
                             "name": c_name,
-                            "link": c_info.get("career_url") or c_info.get("link", ""),
+                            "link": company_url,
                             "referral_contact": c_info.get("referral_contact", ""),
                             "reason": reason
                         })
@@ -975,9 +1875,16 @@ def main():
                     scraped_set.add(c["name"])
 
                 except Exception as exc:
+                    company_url = c.get("official_scrape_url") or c.get("career_url") or c.get("link", "")
+                    company_results[c["name"]] = {
+                        "success": False,
+                        "method": "unknown",
+                        "reason": f"Execution error: {exc}",
+                        "url": company_url,
+                    }
                     failed_companies.append({
                         "name": c["name"],
-                        "link": c.get("career_url") or c.get("link", ""),
+                        "link": company_url,
                         "referral_contact": c.get("referral_contact", ""),
                         "reason": f"Execution error: {exc}"
                     })
@@ -987,20 +1894,62 @@ def main():
                     checkpoint["scraped_companies"] = list(scraped_set)
                     checkpoint["failed_companies"] = failed_companies
                     checkpoint["pending_candidates"] = direct_candidates
-                    save_json(CHECKPOINT_FILE, checkpoint)
+                    checkpoint["scrape_methods"] = {
+                        name: result["method"]
+                        for name, result in company_results.items()
+                        if result["success"]
+                    }
+                    save_json(checkpoint_file, checkpoint)
                     print(f"  -> Progress: {completed_count}/{len(remaining_companies)} companies scraped ({len(direct_candidates)} candidates found)...")
 
-        recovered, failed_companies = scrape_spa_with_playwright(failed_companies, companies_by_name)
+        recovered, failed_companies = scrape_spa_with_playwright(
+            failed_companies,
+            companies_by_name,
+            diagnostics=diagnostics,
+        )
         if recovered:
             direct_candidates.extend(recovered)
+            for company_name in {job["company"] for job in recovered}:
+                previous = company_results.get(company_name, {})
+                company_results[company_name] = {
+                    **previous,
+                    "success": True,
+                    "method": "playwright",
+                    "reason": "",
+                }
             checkpoint["failed_companies"] = failed_companies
             checkpoint["pending_candidates"] = direct_candidates
-            save_json(CHECKPOINT_FILE, checkpoint)
+            checkpoint["scrape_methods"] = {
+                name: result["method"]
+                for name, result in company_results.items()
+                if result["success"]
+            }
+            save_json(checkpoint_file, checkpoint)
 
-        export_to_excel(confirmed_new_jobs, failed_companies, OUTPUT_EXCEL)
+        maybe_export_excel(confirmed_new_jobs, failed_companies, OUTPUT_EXCEL)
 
-    print(f"\n[Stage 1 Summary] Successful: {len(companies) - len(failed_companies)} | Un-scraped/LinkedIn: {len(failed_companies)}")
+    diagnostics["companies"].update({
+        "successful_scrapes": 0,
+        "failed_scrapes": 0,
+        "failure_breakdown": {},
+        "broken_404": [],
+        "scrape_methods": {"ats_api": 0, "html": 0, "playwright": 0, "unknown": 0},
+    })
+    for company_name, result in company_results.items():
+        record_company_scrape(
+            diagnostics,
+            company_name,
+            result["url"],
+            result["success"],
+            result["reason"],
+            result["method"],
+        )
+    print(
+        f"\n[Stage 1 Summary] Successful: {diagnostics['companies']['successful_scrapes']} | "
+        f"Failed: {diagnostics['companies']['failed_scrapes']}"
+    )
     print(f"[*] Total candidate links collected: {len(direct_candidates)}")
+    diagnostics["filtering"]["candidate_links_found"] = len(direct_candidates)
 
     unique_candidates = []
     candidate_hashes = set()
@@ -1011,6 +1960,7 @@ def main():
             unique_candidates.append(cand)
 
     print(f"[*] Brand-new unseen candidates to process: {len(unique_candidates)}")
+    diagnostics["filtering"]["unseen_candidates"] = len(unique_candidates)
 
     # --- STAGE 2: Parallel Page Details Fetching + Playwright + Deterministic YOE Guard ---
     if unique_candidates:
@@ -1018,23 +1968,86 @@ def main():
         with ThreadPoolExecutor(max_workers=8) as executor:
             fetched_candidates = list(executor.map(fetch_job_details, unique_candidates))
 
-        fetched_candidates = fetch_missing_details_with_playwright(fetched_candidates, max_pages=40)
+        fetched_candidates = fetch_missing_details_with_playwright(
+            fetched_candidates,
+            max_pages=80,
+            diagnostics=diagnostics,
+        )
 
         max_allowed_yoe = int(USER_CONFIG.get("max_yoe", 2))
         ai_ready_candidates = []
 
         for job in fetched_candidates:
             txt = job.get("requirements_text", "").strip()
-            if len(txt) < 150:
-                print(f"  [X] SKIPPED (No readable description): {job['company']} - {job['title']}")
+            if should_reject_pre_ai_location(job):
+                print(
+                    f"  [X] REJECTED (Explicit non-{TARGET_LOCATION} job location: "
+                    f"'{job.get('page_location', 'Unspecified')}'): {job['company']} - {job['title']}"
+                )
+                diagnostics["filtering"]["rejected_location_gate"] += 1
+                record_filter_rejection_sample(
+                    diagnostics,
+                    "location_rejected_sample",
+                    {
+                        "company": job.get("company", ""),
+                        "title": job.get("title", ""),
+                        "page_location": job.get("page_location", ""),
+                        "url": job.get("url", ""),
+                    },
+                )
+                record_rejected_candidate(
+                    diagnostics,
+                    job,
+                    "location_gate",
+                    f"Explicit non-{TARGET_LOCATION} location: {job.get('page_location', 'Unspecified')}",
+                )
+                continue
+            if is_closed_posting(txt):
+                print(f"  [X] REJECTED (Posting closed / page not found): {job['company']} - {job['title']}")
+                diagnostics["filtering"]["rejected_closed_posting"] += 1
+                record_rejected_candidate(diagnostics, job, "closed_gate", "Posting closed or page not found")
                 continue
             excessive = has_excessive_min_yoe(txt, max_allowed_yoe)
             if excessive:
                 print(f"  [X] REJECTED (Min YOE > {max_allowed_yoe}: '{excessive[1]}'): {job['company']} - {job['title']}")
+                diagnostics["filtering"]["rejected_excessive_min_yoe"] += 1
+                record_filter_rejection_sample(
+                    diagnostics,
+                    "yoe_rejected_sample",
+                    {
+                        "company": job.get("company", ""),
+                        "title": job.get("title", ""),
+                        "matched_phrase": excessive[1],
+                        "url": job.get("url", ""),
+                    },
+                )
+                record_rejected_candidate(
+                    diagnostics,
+                    job,
+                    "experience_gate",
+                    f"Minimum YOE exceeds {max_allowed_yoe}: {excessive[1]}",
+                )
                 continue
             ai_ready_candidates.append(job)
 
         print(f"[*] Candidates passing description & YOE pre-checks for AI review: {len(ai_ready_candidates)}")
+
+    if external_judge:
+        external = [build_external_candidate(job) for job in ai_ready_candidates] if unique_candidates else []
+        os.makedirs(os.path.dirname(os.path.abspath(args.candidates_out)), exist_ok=True)
+        save_json(args.candidates_out, {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "config": USER_CONFIG,
+            "companies_crawled": len(companies),
+            "failed_companies": failed_companies,
+            "candidates": external,
+        })
+        if os.path.exists(checkpoint_file):
+            os.remove(checkpoint_file)
+        print(f"\n[✓] {len(external)} candidate(s) written to {args.candidates_out}")
+        return {"candidates": external, "failed_companies": failed_companies}
+
+    if unique_candidates:
 
         # --- STAGE 3: Precision Batch AI Verification with 429 Circuit Breaker ---
         if ai_ready_candidates:
@@ -1051,13 +2064,16 @@ def main():
                     time.sleep(5)  # Proactive rate-limit pacing
 
                 print(f"[*] Sending Batch {b_idx}/{len(batches)} ({len(batch)} jobs) to Gemini...")
+                diagnostics["ai"]["batches_sent"] += 1
                 try:
                     evaluations = batch_verify_jobs_with_ai(batch)
                     consecutive_429 = 0
-                except GeminiRateLimitError:
+                except GeminiRateLimitError as exc:
                     consecutive_429 += 1
+                    diagnostics["ai"]["http_429_count"] += exc.count
                     print(f"    [!] Batch {b_idx} failed due to HTTP 429 ({consecutive_429}/3 consecutive limit errors).")
                     if consecutive_429 >= 3:
+                        diagnostics["ai"]["circuit_breaker_triggered"] = True
                         print("\n[!] CIRCUIT BREAKER TRIGGERED: Gemini quota exhausted (3 consecutive 429s).")
                         print("[*] Stopping AI stage safely to preserve confirmed jobs and avoid wasting runner time.")
                         break
@@ -1072,7 +2088,7 @@ def main():
                     ev = eval_map.get(idx)
                     h = compute_job_hash(job["company"], job["title"], job["url"])
 
-                    if ev and ev.get("approved"):
+                    if ev and is_complete_ai_approval(ev):
                         location = ev.get("detected_city") or TARGET_LOCATION
                         exp_sum = ev.get("experience_summary") or default_exp_label
 
@@ -1084,28 +2100,83 @@ def main():
                             "location": location,
                             "url": job["url"],
                             "experience": exp_sum,
-                            "discovered_at": datetime.now().isoformat()
+                            "discovered_at": datetime.now(timezone.utc).isoformat()
                         }
                         confirmed_new_jobs.append(entry)
-                        seen_jobs.append(entry)
                         seen_hashes.add(h)
+                        approved_audit_job = {
+                            "company": job["company"],
+                            "title": job["title"],
+                            "url": job["url"],
+                            "location": location,
+                            "experience": exp_sum,
+                            "text_snippet": job.get("requirements_text", "")[:600],
+                        }
+                        approved_audit_jobs.append(approved_audit_job)
+                        diagnostics["ai"]["approved_jobs"] = approved_audit_jobs
                         print(f"  [✓] APPROVED: {job['company']} - {job['title']} [{location}] -> [Referral: {entry['referral_contact']}]")
                     else:
-                        reason = ev.get("rejection_reason") if ev else "Unconfirmed by AI"
+                        if ev:
+                            reason = (
+                                ev.get("rejection_reason")
+                                or "Required approval criteria were not all explicitly true"
+                            )
+                        else:
+                            reason = "Unconfirmed by AI"
                         print(f"  [X] REJECTED: {job['company']} - {job['title']} (Reason: {reason})")
+                        record_rejected_candidate(diagnostics, job, "ai_verification", reason)
 
                 checkpoint["confirmed_jobs"] = confirmed_new_jobs
+                checkpoint["approved_audit_jobs"] = approved_audit_jobs
                 checkpoint["pending_candidates"] = []
-                save_json(CHECKPOINT_FILE, checkpoint)
-                save_json(SEEN_JOBS_FILE, seen_jobs)
-                export_to_excel(confirmed_new_jobs, failed_companies, OUTPUT_EXCEL)
+                save_json(checkpoint_file, checkpoint)
+                maybe_export_excel(confirmed_new_jobs, failed_companies, OUTPUT_EXCEL)
 
     # --- STAGE 4: Finalization ---
-    save_json(SEEN_JOBS_FILE, seen_jobs)
-    export_to_excel(confirmed_new_jobs, failed_companies, OUTPUT_EXCEL)
+    diagnostics["ai"]["final_approved_count"] = len(confirmed_new_jobs)
+    audit_result = None
+    if diagnostics["ai"]["circuit_breaker_triggered"]:
+        diagnostics["audit_status"] = "skipped_429_circuit_breaker"
+        diagnostics["audit_note"] = "AI audit skipped because the Gemini 429 circuit breaker was triggered."
+    else:
+        try:
+            audit_result = audit_run_with_ai(diagnostics)
+            diagnostics["conclusions"] = str(audit_result.get("conclusions", ""))
+            recommendations = audit_result.get("recommendations", [])
+            diagnostics["recommendations"] = [
+                str(item) for item in recommendations if isinstance(item, (str, int, float))
+            ][:4] if isinstance(recommendations, list) else []
+            diagnostics["demoted_false_positives"] = apply_second_judge_results(
+                confirmed_new_jobs,
+                seen_jobs,
+                approved_audit_jobs,
+                audit_result,
+            )
+            diagnostics["second_judge"] = audit_result.get("second_judge", [])
+            diagnostics["audit_status"] = "completed"
+        except Exception as exc:
+            diagnostics["audit_status"] = "error"
+            diagnostics["audit_error"] = f"{type(exc).__name__}: {exc}"
+            print(f"[!] AI audit failed: {diagnostics['audit_error']}")
 
-    if os.path.exists(CHECKPOINT_FILE):
-        os.remove(CHECKPOINT_FILE)
+    diagnostics["ai"]["final_approved_count"] = len(confirmed_new_jobs)
+    diagnostics["timestamp"] = datetime.now(timezone.utc).isoformat()
+    diagnostics["status"] = "completed"
+
+    # Newly approved jobs are persisted only after the second judge has had a chance to demote them.
+    add_confirmed_jobs_to_seen(confirmed_new_jobs, seen_jobs)
+    save_json(seen_jobs_file, seen_jobs)
+    audit_history = load_json(AUDIT_REPORT_FILE, {})
+    runs = audit_history.get("runs", []) if isinstance(audit_history, dict) else []
+    if not isinstance(runs, list):
+        runs = []
+    runs.append(diagnostics)
+    report = {"last_run": diagnostics, "runs": runs[-5:]}
+    save_json(AUDIT_REPORT_FILE, report)
+    maybe_export_excel(confirmed_new_jobs, failed_companies, OUTPUT_EXCEL)
+
+    if os.path.exists(checkpoint_file):
+        os.remove(checkpoint_file)
 
     print(f"\n" + "=" * 60)
     print(f"[✓] CRAWL COMPLETED SUCCESSFULLY!")
@@ -1118,5 +2189,7 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        print(f"\n[!] Unexpected exit: {exc}")
+        print(f"\n[!] Unexpected exit: {type(exc).__name__}: {exc}")
+        # Non-zero exit so GitHub Actions marks the run as failed (and the backup trigger is not skipped).
+        sys.exit(1)
         print("Progress checkpoint and Excel are preserved.")

@@ -1,4 +1,8 @@
 .env
+config.local.json
+seen_jobs.json
+audit_report.json
+run_diagnostics.json
 master_companies_with_referrals.json
 master_companies_with_referrals.xlsx
 master_companies.json
@@ -7,3 +11,6 @@ new_jobs_*.xlsx
 __pycache__/
 *.pyc
 .DS_Store
+# Local agent review queue and personal profile (never commit)
+.job_agent/
+candidate_profile.local.md
