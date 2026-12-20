@@ -1,0 +1,8 @@
+node_modules/
+.env
+wa_auth_session*/
+whatsapp_seen.json
+.DS_Store
+sent_links.json
+jobs_inbox.jsonl
+groups.local.json

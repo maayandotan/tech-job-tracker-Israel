@@ -12,6 +12,7 @@ Sources that feed the queue:
   crawl   a local crawl with no Gemini key: every pre-filtered candidate,
           with its full job text, for the agent to judge itself
   import  any JSON / JSONL list of jobs (e.g. from a WhatsApp or e-mail scanner)
+  enrich  fill HireMe teasers with the full posting and the employer's name
 
 Typical agent loop:
   python job_agent.py sync
@@ -23,8 +24,11 @@ Typical agent loop:
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
+import time
+import urllib.request
 from datetime import datetime, timedelta, timezone
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -33,6 +37,7 @@ QUEUE_FILE = os.path.join(STATE_DIR, "queue.json")
 CLOUD_SEEN_FILE = os.path.join(STATE_DIR, "cloud_seen_jobs.json")
 CRAWL_OUT_FILE = os.path.join(STATE_DIR, "crawl_candidates.json")
 SOURCES_FILE = os.path.join(STATE_DIR, "import_sources.json")
+BUILTIN_SOURCES = {"whatsapp": os.path.join(BASE_DIR, "whatsapp", "jobs_inbox.jsonl")}
 
 # Private referral map (git-ignored). Same lookup order as the crawler.
 REFERRAL_FILES = [
@@ -234,6 +239,10 @@ def cmd_import(args):
     """
     sources = _load(SOURCES_FILE, {})
     if args.all:
+        # The WhatsApp agent in this repo writes here; pick it up without any setup.
+        for label, path in BUILTIN_SOURCES.items():
+            if label not in sources and os.path.exists(path):
+                sources[label] = path
         if not sources:
             sys.exit("No remembered sources yet. Import a file once with --source <label>.")
         for label, path in sources.items():
@@ -316,6 +325,115 @@ def _fetch_text(job):
     return fetched.get("requirements_text", ""), fetched.get("page_location", "Unspecified")
 
 
+# --- HireMe (hiremetech.com) -------------------------------------------------
+# WhatsApp posts from HireMe carry only a teaser, and the web page hides the
+# employer field. The site's own JSON endpoint returns the full posting, and
+# the employer's name is usually written in the description itself.
+HIREME_JOB_RE = re.compile(r"hiremetech\.com/job/(\d+)")
+HIREME_API = "https://hiremetech.com/api/jobs/{}"
+UNKNOWN_COMPANIES = {"", "unknown", "company", "n/a"}
+_NAME = r"[A-Za-z][\w.&'\-]*(?: [A-Z][\w.&'\-]*){0,2}"
+_NOT_NAMES = {"us", "the", "this", "our", "you", "me", "we", "it", "position", "role", "job", "company"}
+_COMPANY_PATTERNS = [
+    re.compile(r"\|\s*(" + _NAME + r")\s+About\s+\1\b"),          # "Title | YESOD  About YESOD"
+    re.compile(r"\bAbout (" + _NAME + r")\b"),                      # "About Earnix"
+    re.compile(r"^\s*(?:Position_Intro:\s*)?(" + _NAME + r")(?:, (?:an?|the) | is (?:the|an?) )"),  # "inManage, a ..." / "Earnix is the ..."
+]
+
+
+def guess_company(*texts):
+    """Best-effort employer name from posting text; '' when unsure."""
+    for pattern in _COMPANY_PATTERNS:
+        for text in texts:
+            # the "^" pattern looks at each line's start, the others at the whole text
+            chunks = (text or "").splitlines() if pattern.pattern.startswith("^") else [text or ""]
+            for chunk in chunks:
+                m = pattern.search(chunk)
+                if not m:
+                    continue
+                name = m.group(1).strip()
+                # a brand name starts uppercase or has an inner capital ("inManage")
+                if name.split()[0].lower() not in _NOT_NAMES and (name[0].isupper() or any(c.isupper() for c in name[1:])):
+                    return name
+    return ""
+
+
+def fetch_hireme(url, timeout=20):
+    """Full posting from HireMe's JSON endpoint, or None if the link is not a HireMe job."""
+    m = HIREME_JOB_RE.search(url or "")
+    if not m:
+        return None
+    req = urllib.request.Request(HIREME_API.format(m.group(1)),
+                                 headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.load(resp)
+    job = data.get("job", data)
+    loc = job.get("location") or {}
+    basic = loc.get("basic", {}) if isinstance(loc, dict) else {}
+    model = (loc.get("work_model") or {}).get("display_tag", "") if isinstance(loc, dict) else ""
+    exp = job.get("experience") or {}
+    years = ""
+    if isinstance(exp, dict) and (exp.get("min_years") is not None or exp.get("max_years") is not None):
+        lo, hi = exp.get("min_years"), exp.get("max_years")
+        years = f"{lo or 0}-{hi} years" if hi is not None else f"{lo}+ years"
+    parts = [job.get(k) or "" for k in ("description", "requirements", "benefits")]
+    text = "\n\n".join(p.strip() for p in parts if p and p.strip())
+    company = (job.get("company_name") or (job.get("company") or {}).get("name") or "").strip()
+    return {
+        "company": company or guess_company(*parts),
+        "location": ", ".join(x for x in (basic.get("display_name", ""), model) if x),
+        "experience": years,
+        "posted": job.get("posted_date", ""),
+        "closed": bool(job.get("closure_reason")) or job.get("job_status") not in (None, "published"),
+        "text": text,
+    }
+
+
+def enrich_job(job):
+    """Fill a HireMe job's text, company, location and experience. Returns a short status line."""
+    info = fetch_hireme(job.get("url"))
+    if info is None:
+        return None
+    if info["text"]:
+        job["requirements_text"] = info["text"]
+    if info["company"] and (job.get("company") or "").strip().lower() in UNKNOWN_COMPANIES:
+        job["company"] = info["company"]
+    for key in ("location", "experience"):
+        if info[key] and not job.get(key):
+            job[key] = info[key]
+    if info["posted"]:
+        job["posted"] = info["posted"]
+    job["hireme_enriched"] = _now()
+    if info["closed"] and job.get("status") in OPEN_STATUSES:
+        job["status"] = "closed"
+        job["note"] = "closed on HireMe"
+        job["reviewed_at"] = _now()
+    return f"{job['company']} | {job.get('experience', '')} | posted {info['posted']}" + (" | CLOSED" if info["closed"] else "")
+
+
+def cmd_enrich(args):
+    queue = load_queue()
+    if args.ids:
+        jobs = [queue["jobs"][i] for i in args.ids if i in queue["jobs"]]
+    else:
+        jobs = [j for j in queue["jobs"].values() if j.get("status") == "new"
+                and HIREME_JOB_RE.search(j.get("url") or "") and (args.refetch or not j.get("hireme_enriched"))]
+    done = 0
+    for n, job in enumerate(jobs):
+        if n:
+            time.sleep(args.delay)
+        try:
+            line = enrich_job(job)
+        except Exception as exc:  # network / bad JSON: leave the job as it is
+            print(f"!! {job['id']} {exc}")
+            continue
+        if line:
+            done += 1
+            print(f"{job['id']} {line}")
+    save_queue(queue)
+    print(f"-- enriched {done} HireMe job(s).")
+
+
 def cmd_show(args):
     queue = load_queue()
     for jid in args.ids:
@@ -323,7 +441,13 @@ def cmd_show(args):
         if not job:
             print(f"!! unknown id {jid}")
             continue
-        if args.fetch and job.get("url") and (args.refetch or not job.get("requirements_text")):
+        if args.fetch and HIREME_JOB_RE.search(job.get("url") or "") and (args.refetch or not job.get("hireme_enriched")):
+            try:
+                enrich_job(job)
+                save_queue(queue)
+            except Exception as exc:
+                print(f"!! HireMe fetch failed: {exc}")
+        elif args.fetch and job.get("url") and (args.refetch or not job.get("requirements_text")):
             text, loc = _fetch_text(job)
             if text:
                 job["requirements_text"] = text
@@ -407,6 +531,12 @@ def build_parser():
     s.add_argument("--refetch", action="store_true", help="with --fetch, download even if cached")
     s.add_argument("--max-chars", type=int, default=4000)
     s.set_defaults(func=cmd_show)
+
+    s = sub.add_parser("enrich", help="fill HireMe jobs (text, company, experience) from the site's JSON")
+    s.add_argument("ids", nargs="*", help="default: every new HireMe job not enriched yet")
+    s.add_argument("--refetch", action="store_true")
+    s.add_argument("--delay", type=float, default=1.5, help="seconds between requests")
+    s.set_defaults(func=cmd_enrich)
 
     s = sub.add_parser("mark", help="record a review decision")
     s.add_argument("ids", nargs="+")

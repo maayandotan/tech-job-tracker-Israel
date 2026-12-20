@@ -1,0 +1,76 @@
+export const USER_PREFERENCES = {
+  targetRoles: [
+    "Software Engineer",
+    "Full Stack Developer",
+    "Backend Developer",
+    "Frontend Developer",
+    "AI Engineer / GenAI / LLM Developer",
+    "Python / Node.js / React Developer"
+  ],
+  maxExperienceYears: 2, // משרה מעבר לרף תיפסל רק אם הדרישה ברורה
+  entryLevelCues: ["entry", "junior", "student", "grad"],
+  nonTargetSeniorityMarkers: [
+    "mid",
+    "mid-level",
+    "senior",
+    "sr",
+    "lead",
+    "staff",
+    "principal",
+    "architect",
+    "head of",
+    "vp",
+    "manager",
+    "3+ years",
+    "3+ yrs",
+    "4+ years",
+    "5+ years",
+    "שנות ניסיון 3",
+    "3 שנות ניסיון",
+    "4 שנות ניסיון",
+    "5 שנות ניסיון"
+  ],
+  nonTargetRoleMarkers: [
+    "qa",
+    "quality assurance",
+    "manual qa",
+    "sales",
+    "account executive",
+    "sdr",
+    "bdr",
+    "marketing",
+    "product manager",
+    "hr",
+    "recruiter",
+    "legal",
+    "finance",
+    "accountant",
+    "materials engineer",
+    "mechanical engineer",
+    "civil engineer",
+    "hardware"
+  ],
+  targetRoleMarkers: [
+    "software",
+    "full stack",
+    "full-stack",
+    "backend",
+    "back-end",
+    "frontend",
+    "front-end",
+    "ai",
+    "genai",
+    "llm"
+  ],
+  excludedKeywords: [
+    "qa manual",
+    "helpdesk",
+    "system administrator",
+    "tier 1",
+    "tier 2",
+    "sales",
+    "marketing",
+    "hr ",
+    "product manager"
+  ]
+};

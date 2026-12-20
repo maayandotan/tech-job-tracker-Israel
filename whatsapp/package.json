@@ -1,0 +1,23 @@
+{
+  "name": "whatsapp-job-agent",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Listens to WhatsApp job groups and alerts you about matching jobs",
+  "main": "agent.js",
+  "scripts": {
+    "setup": "node setup.js",
+    "start": "node agent.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@google/genai": "^1.0.0",
+    "@hapi/boom": "^10.0.1",
+    "@whiskeysockets/baileys": "^7.0.0",
+    "dotenv": "^16.4.5",
+    "pino": "^9.5.0",
+    "qrcode-terminal": "^0.12.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

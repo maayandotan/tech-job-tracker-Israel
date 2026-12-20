@@ -18,16 +18,21 @@ personal details into tracked files, and never push from this workflow.
 - `config.json` / `config.local.json` - the crawler's role and experience filters.
 
 ## Steps
+0. **Set up first.** If the tracker is not set up yet (`sync` finds no data branch on `origin`), use the
+   tracker-setup skill, then come back here.
 1. **Profile.** Read `candidate_profile.local.md`. If it is missing, build it from
    `candidate_profile.example.md` with the user (or from a CV skill's data files if one is installed),
    save it as `candidate_profile.local.md`, and confirm it with the user before judging anything.
-2. **Collect** (pick what the user asked for; default = sync, plus `import --all` if sources are remembered):
+2. **Collect** (pick what the user asked for; default = `sync` plus `import --all`, which also picks up
+   `whatsapp/jobs_inbox.jsonl` when the WhatsApp agent is installed):
    - `python3 job_agent.py sync --days 14` - jobs the cloud crawler already approved (fast, no scraping).
    - `python3 job_agent.py crawl` - full local crawl, ~5-15 min; run it in the background.
      Use `--companies "wix,monday"` or `--limit 30` for a quick run. No Gemini key needed: you are the judge.
    - `python3 job_agent.py import <file> --source whatsapp` - JSON list or JSONL with
      `company`, `title`, `url` and/or `text` per job. The path is remembered:
      later, `python3 job_agent.py import --all` re-reads every known source (safe to repeat).
+     `python3 job_agent.py enrich` - fill HireMe (hiremetech.com) teasers from the site's JSON: full text,
+     the employer guessed from the text, experience, and dead postings marked `closed`. No browser needed.
      Imported posts often have no company; infer it from the text and the link when reviewing,
      and record it with `mark <id> --company <name> ...` so `show` finds the referral.
 3. **Triage cheaply.** `python3 job_agent.py list --status new`. Reject obvious misfits from the title
@@ -52,3 +57,5 @@ personal details into tracked files, and never push from this workflow.
 - Never apply, send messages, or fill application forms on the user's behalf.
 - Keep token use low: titles first, full text only for survivors, `--max-chars 2500` is usually enough.
 - Jobs from the cloud were approved by Gemini; still check them against the personal profile.
+- WhatsApp posts arrive whether or not Gemini approved them (note "Gemini: not forwarded"). Gemini only
+  decides the live alert: judge every post yourself, and never reject one because of that note.
